@@ -1,0 +1,50 @@
+name: Registra stream (programmato)
+
+on:
+  workflow_dispatch:
+  schedule:
+    # minuto ora giorno mese giorno-settimana, in UTC (Italia inverno = UTC+1)
+    # ESEMPIO: 15 dicembre alle 08:00 UTC = 09:00 italiane
+    - cron: "0 8 15 12 *"
+
+jobs:
+  registra:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Installa strumenti
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          python3 -m pip install -U yt-dlp streamlink
+
+      - name: Registra
+        env:
+          URL: ${{ vars.STREAM_URL }}
+          MAXMIN: ${{ vars.DURATA_MAX_MIN || '340' }}
+        run: |
+          if [ -z "$URL" ]; then
+            echo "Nessun link impostato (variabile STREAM_URL vuota)."
+            exit 1
+          fi
+          mkdir -p rec
+          timeout "${MAXMIN}m" yt-dlp \
+            --live-from-start --wait-for-video 30 \
+            --hls-use-mpegts --no-part \
+            -o "rec/stream_%(epoch)s.%(ext)s" "$URL" || true
+
+          if [ -z "$(ls -A rec 2>/dev/null)" ]; then
+            timeout "${MAXMIN}m" streamlink --retry-streams 30 --retry-max 0 \
+              "$URL" best -o "rec/stream_$(date +%s).ts" || true
+          fi
+
+          ls -lh rec
+
+      - name: Salva la registrazione
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: registrazione
+          path: rec/
+          retention-days: 7
+          if-no-files-found: warn
