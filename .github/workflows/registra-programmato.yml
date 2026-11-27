@@ -5,7 +5,7 @@ on:
   schedule:
     # minuto ora giorno mese giorno-settimana, in UTC (Italia inverno = UTC+1)
     # ESEMPIO: 15 dicembre alle 08:00 UTC = 09:00 italiane
-    - cron: "0 8 15 12 *"
+    - cron: "0 8 04 12 *"
 
 jobs:
   registra:
