@@ -1,0 +1,52 @@
+name: Registra stream
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "Link dello streaming"
+        required: true
+        type: string
+      durata_max_min:
+        description: "Minuti massimi di attesa + registrazione (max 340)"
+        required: false
+        default: "340"
+        type: string
+
+jobs:
+  registra:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Installa strumenti
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          python3 -m pip install -U yt-dlp streamlink
+
+      - name: Registra
+        env:
+          URL: ${{ inputs.url }}
+          MAXMIN: ${{ inputs.durata_max_min }}
+        run: |
+          mkdir -p rec
+          timeout "${MAXMIN}m" yt-dlp \
+            --live-from-start --wait-for-video 30 \
+            --hls-use-mpegts --no-part \
+            -o "rec/stream_%(epoch)s.%(ext)s" "$URL" || true
+
+          if [ -z "$(ls -A rec 2>/dev/null)" ]; then
+            timeout "${MAXMIN}m" streamlink --retry-streams 30 --retry-max 0 \
+              "$URL" best -o "rec/stream_$(date +%s).ts" || true
+          fi
+
+          ls -lh rec
+
+      - name: Salva la registrazione
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: registrazione
+          path: rec/
+          retention-days: 7
+          if-no-files-found: warn
