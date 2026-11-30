@@ -1,0 +1,323 @@
+name: Registra sala virtuale (browser)
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "Link della sala (o della sala d'attesa)"
+        required: true
+        type: string
+      nome:
+        description: "Nome con cui entrare nella sala"
+        required: false
+        default: "Giovanni Penno"
+        type: string
+      durata_max_min:
+        description: "Minuti massimi in tutto (attesa + registrazione). Per il test: 3"
+        required: false
+        default: "320"
+        type: string
+  schedule:
+    # Orari in UTC (a dicembre Italia = UTC+1). Partono 30 minuti prima della sessione.
+    # SESSIONE_1: mercoledi 2 dicembre ore 9:00  (avvio 8:30 italiane)
+    - cron: "30 7 2 12 *"
+    # SESSIONE_2: mercoledi 2 dicembre ore 14:00 (avvio 13:30 italiane)
+    - cron: "30 12 2 12 *"
+    # SESSIONE_3: venerdi 4 dicembre ore 9:00    (avvio 8:30 italiane)
+    - cron: "30 7 4 12 *"
+    # SESSIONE_4: venerdi 4 dicembre ore 10:30   (avvio 10:00 italiane)
+    - cron: "0 9 4 12 *"
+
+jobs:
+  registra:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Installa strumenti
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg xvfb pulseaudio pulseaudio-utils
+          python3 -m pip install playwright
+          python3 -m playwright install --with-deps chromium
+
+      - name: Registra
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          URL_MANUALE: ${{ inputs.url }}
+          LINK_1: ${{ secrets.SESSIONE_1 }}
+          LINK_2: ${{ secrets.SESSIONE_2 }}
+          LINK_3: ${{ secrets.SESSIONE_3 }}
+          LINK_4: ${{ secrets.SESSIONE_4 }}
+          NOME: ${{ inputs.nome || vars.NOME_PARTECIPANTE || 'Giovanni Penno' }}
+          MAXMIN: ${{ inputs.durata_max_min || '320' }}
+        run: |
+          mkdir -p out
+          URL="$URL_MANUALE"
+          if [ "$EVENT" = "schedule" ]; then
+            case "$SCHEDULE" in
+              "30 7 2 12 *")  URL="$LINK_1" ;;
+              "30 12 2 12 *") URL="$LINK_2" ;;
+              "30 7 4 12 *")  URL="$LINK_3" ;;
+              "0 9 4 12 *")   URL="$LINK_4" ;;
+            esac
+          fi
+          if [ -z "$URL" ]; then
+            echo "Nessun link impostato per questa sessione (segreto SESSIONE_x vuoto)."
+            exit 1
+          fi
+          export URL
+
+          # Schermo virtuale e scheda audio virtuale
+          export DISPLAY=:99
+          Xvfb :99 -screen 0 1280x720x24 -nolisten tcp &
+          sleep 2
+          pulseaudio -D --exit-idle-time=-1
+          sleep 2
+          pactl load-module module-null-sink sink_name=virt sink_properties=device.description=virt
+          pactl set-default-sink virt
+          pactl info | head -n 5
+
+          cat > rec.py << 'PYEOF'
+          import os, subprocess, sys, time, datetime
+          from playwright.sync_api import sync_playwright
+
+          URL = os.environ["URL"]
+          NOME = os.environ.get("NOME") or "Giovanni Penno"
+          MAXMIN = int(os.environ.get("MAXMIN") or "320")
+          OUT = "out"
+          VIDEO = OUT + "/registrazione.mkv"
+          T0 = time.time()
+          DEADLINE = T0 + MAXMIN * 60
+
+          ENDED = ["meeting has ended", "session has ended", "sessione è terminata",
+                   "riunione è terminata", "sessione terminata", "è stata terminata"]
+
+
+          def log(msg):
+              line = "[%s UTC] %s" % (datetime.datetime.utcnow().strftime("%H:%M:%S"), msg)
+              print(line, flush=True)
+              with open(OUT + "/log.txt", "a") as f:
+                  f.write(line + "\n")
+
+
+          def short(url):
+              # niente query string: puo' contenere token di accesso
+              return url.split("?")[0]
+
+
+          def shot(page, name):
+              try:
+                  page.screenshot(path="%s/%s.png" % (OUT, name))
+              except Exception as e:
+                  log("screenshot non riuscito: %s" % str(e)[:80])
+
+
+          def visible(page, selector):
+              try:
+                  loc = page.locator(selector).first
+                  return loc if (loc.count() and loc.is_visible()) else None
+              except Exception:
+                  return None
+
+
+          def in_room(page):
+              if "html5client" in page.url:
+                  return True
+              return visible(page, '[data-test="audioModal"], [data-test="actionsBar"]') is not None
+
+
+          def try_name(page):
+              loc = visible(page, 'input[name="join_name"], input#join_name, input[name="name"]')
+              if not loc:
+                  return False
+              try:
+                  if not loc.input_value():
+                      loc.fill(NOME)
+                  for b in ['button:has-text("Join")', 'button:has-text("Entra")',
+                            'button:has-text("Partecipa")', 'button[type="submit"]',
+                            'input[type="submit"]']:
+                      btn = visible(page, b)
+                      if btn:
+                          btn.click(timeout=3000)
+                          return True
+                  loc.press("Enter")
+                  return True
+              except Exception:
+                  return False
+
+
+          def try_listen_only(page):
+              for s in ['[data-test="listenOnlyBtn"]', 'button[aria-label="Listen only"]',
+                        'button[aria-label="Solo ascolto"]', 'button:has-text("Listen only")',
+                        'button:has-text("Solo ascolto")']:
+                  btn = visible(page, s)
+                  if btn:
+                      try:
+                          btn.click(timeout=3000)
+                          return True
+                      except Exception:
+                          pass
+              return False
+
+
+          def ended_text(page):
+              try:
+                  t = page.locator("body").inner_text(timeout=2000).lower()
+                  return any(p in t for p in ENDED)
+              except Exception:
+                  return False
+
+
+          def start_ffmpeg():
+              cmd = ["ffmpeg", "-y", "-loglevel", "warning",
+                     "-thread_queue_size", "1024", "-f", "x11grab", "-draw_mouse", "0",
+                     "-framerate", "15", "-video_size", "1280x720", "-i", ":99",
+                     "-thread_queue_size", "1024", "-f", "pulse", "-i", "virt.monitor",
+                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "30",
+                     "-maxrate", "1500k", "-bufsize", "3000k", "-pix_fmt", "yuv420p", "-g", "30",
+                     "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-af", "aresample=async=1",
+                     VIDEO]
+              return subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                                      stderr=open(OUT + "/ffmpeg.log", "w"))
+
+
+          def stop_ffmpeg(p):
+              try:
+                  p.stdin.write(b"q")
+                  p.stdin.flush()
+              except Exception:
+                  pass
+              try:
+                  p.wait(timeout=90)
+              except subprocess.TimeoutExpired:
+                  p.terminate()
+                  try:
+                      p.wait(timeout=20)
+                  except subprocess.TimeoutExpired:
+                      p.kill()
+
+
+          def main():
+              ff = None
+              status = 1
+              with sync_playwright() as pw:
+                  browser = pw.chromium.launch(headless=False, args=[
+                      "--window-size=1280,720", "--window-position=0,0", "--kiosk",
+                      "--autoplay-policy=no-user-gesture-required",
+                      "--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream",
+                      "--disable-infobars", "--force-device-scale-factor=1",
+                      "--disable-renderer-backgrounding",
+                      "--disable-backgrounding-occluded-windows"])
+                  ctx = browser.new_context(no_viewport=True, locale="it-IT")
+                  page = ctx.new_page()
+                  log("Apro la pagina: %s" % short(URL))
+                  for attempt in range(10):
+                      try:
+                          page.goto(URL, wait_until="domcontentloaded", timeout=60000)
+                          break
+                      except Exception as e:
+                          log("pagina non raggiungibile (%d): %s" % (attempt + 1, str(e)[:80]))
+                          time.sleep(20)
+
+                  in_seen = False
+                  audio_done = False
+                  gone_since = None
+                  last_beat = time.time()
+                  last_shot = 0
+                  rec_start = None
+                  n = 0
+                  while time.time() < DEADLINE:
+                      n += 1
+                      try:
+                          pages = ctx.pages
+                          cur = pages[-1] if pages else page
+                          if not in_seen:
+                              if visible(cur, 'input[type="password"]'):
+                                  log("La pagina richiede un accesso con password: non posso proseguire.")
+                                  shot(cur, "login_richiesto")
+                                  status = 2
+                                  break
+                              try_name(cur)
+                          if in_room(cur):
+                              if not in_seen:
+                                  in_seen = True
+                                  log("Sala rilevata: %s" % short(cur.url))
+                                  ff = start_ffmpeg()
+                                  rec_start = time.time()
+                                  log("Registrazione avviata")
+                                  time.sleep(4)
+                                  shot(cur, "sala_1")
+                              if not audio_done and try_listen_only(cur):
+                                  audio_done = True
+                                  log("Audio: scelto solo ascolto")
+                                  time.sleep(3)
+                                  shot(cur, "sala_audio")
+                          if in_seen and n % 5 == 0:
+                              bad = (not in_room(cur)) or ended_text(cur)
+                              if bad:
+                                  if gone_since is None:
+                                      gone_since = time.time()
+                                      log("Possibile fine sessione, controllo ancora...")
+                                  elif time.time() - gone_since >= 60:
+                                      log("Sessione terminata")
+                                      status = 0
+                                      break
+                              else:
+                                  gone_since = None
+                          if time.time() - last_shot > 600:
+                              last_shot = time.time()
+                              shot(cur, "stato_%s" % datetime.datetime.utcnow().strftime("%H%M"))
+                          if time.time() - last_beat > 300:
+                              last_beat = time.time()
+                              if in_seen:
+                                  size = os.path.getsize(VIDEO) // (1024 * 1024) if os.path.exists(VIDEO) else 0
+                                  log("In registrazione da %d min, file %d MB" % ((time.time() - rec_start) // 60, size))
+                              else:
+                                  log("Ancora in attesa della sala (%s)" % short(cur.url))
+                      except Exception as e:
+                          log("avviso: %s" % str(e)[:100])
+                      time.sleep(3)
+                  else:
+                      if in_seen:
+                          log("Raggiunto il tempo massimo")
+                          status = 0
+                      else:
+                          log("Tempo massimo raggiunto senza entrare nella sala")
+
+                  try:
+                      shot(ctx.pages[-1], "finale")
+                  except Exception:
+                      pass
+                  if ff:
+                      stop_ffmpeg(ff)
+                      log("Registrazione fermata")
+                  browser.close()
+              return status
+
+
+          sys.exit(main())
+          PYEOF
+
+          set +e
+          python3 rec.py
+          STATUS=$?
+          set -e
+
+          # Conversione in mp4 (si apre ovunque, anche con QuickTime)
+          if [ -s out/registrazione.mkv ]; then
+            ffmpeg -y -loglevel error -i out/registrazione.mkv -c copy -movflags +faststart out/registrazione.mp4 \
+              && rm out/registrazione.mkv
+          fi
+          ls -lh out
+          exit $STATUS
+
+      - name: Salva registrazione e log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: registrazione
+          path: out/
+          retention-days: 5
+          compression-level: 0
+          if-no-files-found: warn
