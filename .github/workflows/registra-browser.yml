@@ -76,6 +76,8 @@ jobs:
           sleep 2
           pactl load-module module-null-sink sink_name=virt sink_properties=device.description=virt
           pactl set-default-sink virt
+          pactl load-module module-null-sink sink_name=mic sink_properties=device.description=mic
+          pactl set-default-source mic.monitor
           pactl info | head -n 5
 
           cat > rec.py << 'PYEOF'
@@ -134,6 +136,7 @@ jobs:
               try:
                   if not loc.input_value():
                       loc.fill(NOME)
+                      log("Nome inserito nella pagina di ingresso")
                   for b in ['button:has-text("Join")', 'button:has-text("Entra")',
                             'button:has-text("Partecipa")', 'button[type="submit"]',
                             'input[type="submit"]']:
@@ -147,18 +150,36 @@ jobs:
                   return False
 
 
-          def try_listen_only(page):
-              for s in ['[data-test="listenOnlyBtn"]', 'button[aria-label="Listen only"]',
-                        'button[aria-label="Solo ascolto"]', 'button:has-text("Listen only")',
-                        'button:has-text("Solo ascolto")']:
-                  btn = visible(page, s)
-                  if btn:
-                      try:
-                          btn.click(timeout=3000)
-                          return True
-                      except Exception:
-                          pass
-              return False
+          def dialog_open(page):
+              return visible(page, '[role="dialog"]') is not None
+
+
+          AUDIO_STEPS = [
+              ("solo ascolto", ['[data-test="listenOnlyBtn"]', 'button[aria-label="Solo ascolto"]',
+                                'button[aria-label="Listen only"]', 'button:has-text("Solo ascolto")',
+                                'button:has-text("Listen only")']),
+              ("attiva audio", ['[data-test="joinEchoTestButton"]', 'button:has-text("Attiva audio")',
+                                'button:has-text("Join audio")', 'button:has-text("Activate audio")']),
+              ("conferma eco", ['[data-test="echoYesBtn"]', 'button:has-text("Sì")',
+                                'button:has-text("Yes")']),
+          ]
+
+
+          def handle_audio(page):
+              # Ritorna "fatto" (nessuna finestra aperta), "cliccato" o "niente"
+              if not dialog_open(page):
+                  return "fatto"
+              for nome, sels in AUDIO_STEPS:
+                  for sel in sels:
+                      btn = visible(page, sel)
+                      if btn:
+                          try:
+                              btn.click(timeout=3000)
+                              log("Audio: premuto '%s'" % nome)
+                              return "cliccato"
+                          except Exception:
+                              pass
+              return "niente"
 
 
           def ended_text(page):
@@ -205,7 +226,7 @@ jobs:
                   browser = pw.chromium.launch(headless=False, args=[
                       "--window-size=1280,720", "--window-position=0,0", "--kiosk",
                       "--autoplay-policy=no-user-gesture-required",
-                      "--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream",
+                      "--use-fake-ui-for-media-stream",
                       "--disable-infobars", "--force-device-scale-factor=1",
                       "--disable-renderer-backgrounding",
                       "--disable-backgrounding-occluded-windows"])
@@ -226,6 +247,8 @@ jobs:
                   last_beat = time.time()
                   last_shot = 0
                   rec_start = None
+                  audio_tries = 0
+                  audio_miss = 0
                   n = 0
                   while time.time() < DEADLINE:
                       n += 1
@@ -248,11 +271,26 @@ jobs:
                                   log("Registrazione avviata")
                                   time.sleep(4)
                                   shot(cur, "sala_1")
-                              if not audio_done and try_listen_only(cur):
-                                  audio_done = True
-                                  log("Audio: scelto solo ascolto")
-                                  time.sleep(3)
-                                  shot(cur, "sala_audio")
+                              if not audio_done:
+                                  r = handle_audio(cur)
+                                  if r == "cliccato":
+                                      audio_tries += 1
+                                      time.sleep(3)
+                                  elif r == "fatto":
+                                      if audio_tries > 0 or time.time() - rec_start > 60:
+                                          audio_done = True
+                                          log("Audio: finestra chiusa")
+                                          time.sleep(2)
+                                          shot(cur, "sala_audio")
+                                  else:
+                                      audio_miss += 1
+                                      if audio_miss in (5, 20):
+                                          try:
+                                              testi = cur.locator('[role="dialog"] button').all_inner_texts()
+                                          except Exception:
+                                              testi = []
+                                          log("Finestra aperta ma nessun pulsante noto. Pulsanti: %s" % testi)
+                                          shot(cur, "audio_non_gestito")
                           if in_seen and n % 5 == 0:
                               bad = (not in_room(cur)) or ended_text(cur)
                               if bad:
@@ -265,7 +303,7 @@ jobs:
                                       break
                               else:
                                   gone_since = None
-                          if time.time() - last_shot > 600:
+                          if time.time() - last_shot > (120 if time.time() - T0 < 900 else 600):
                               last_shot = time.time()
                               shot(cur, "stato_%s" % datetime.datetime.utcnow().strftime("%H%M"))
                           if time.time() - last_beat > 300:
