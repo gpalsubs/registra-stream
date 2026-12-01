@@ -3,9 +3,20 @@ name: Registra sala virtuale (browser)
 on:
   workflow_dispatch:
     inputs:
+      sessione:
+        description: "Quale sessione registrare (usa il link salvato nei segreti). Se scegli manuale, usa il link qui sotto"
+        required: false
+        default: "manuale"
+        type: choice
+        options:
+          - manuale
+          - SESSIONE_1
+          - SESSIONE_2
+          - SESSIONE_3
+          - SESSIONE_4
       url:
-        description: "Link della sala (o della sala d'attesa)"
-        required: true
+        description: "Link della sala (solo se sessione = manuale)"
+        required: false
         type: string
       nome:
         description: "Nome con cui entrare nella sala"
@@ -45,6 +56,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           SCHEDULE: ${{ github.event.schedule }}
           URL_MANUALE: ${{ inputs.url }}
+          SESSIONE: ${{ inputs.sessione }}
           LINK_1: ${{ secrets.SESSIONE_1 }}
           LINK_2: ${{ secrets.SESSIONE_2 }}
           LINK_3: ${{ secrets.SESSIONE_3 }}
@@ -61,9 +73,16 @@ jobs:
               "30 7 4 12 *")  URL="$LINK_3" ;;
               "0 9 4 12 *")   URL="$LINK_4" ;;
             esac
+          elif [ -n "$SESSIONE" ] && [ "$SESSIONE" != "manuale" ]; then
+            case "$SESSIONE" in
+              SESSIONE_1) URL="$LINK_1" ;;
+              SESSIONE_2) URL="$LINK_2" ;;
+              SESSIONE_3) URL="$LINK_3" ;;
+              SESSIONE_4) URL="$LINK_4" ;;
+            esac
           fi
           if [ -z "$URL" ]; then
-            echo "Nessun link impostato per questa sessione (segreto SESSIONE_x vuoto)."
+            echo "Nessun link per questa sessione (segreto SESSIONE_x vuoto, o campo link vuoto)."
             exit 1
           fi
           export URL
@@ -81,7 +100,7 @@ jobs:
           pactl info | head -n 5
 
           cat > rec.py << 'PYEOF'
-          import os, subprocess, sys, time, datetime
+          import os, re, subprocess, sys, time, datetime
           from playwright.sync_api import sync_playwright
 
           URL = os.environ["URL"]
@@ -92,8 +111,24 @@ jobs:
           T0 = time.time()
           DEADLINE = T0 + MAXMIN * 60
 
+          ZOOM = "zoom.us" in URL
+
           ENDED = ["meeting has ended", "session has ended", "sessione è terminata",
-                   "riunione è terminata", "sessione terminata", "è stata terminata"]
+                   "riunione è terminata", "sessione terminata", "è stata terminata",
+                   "ended by host", "has ended this meeting", "has been ended"]
+
+          AUTH_PHRASES = ["authorized attendees only", "sign in to join", "authenticated users"]
+          NAME_SEL = ('input#input-for-name, input[name="inputname"], '
+                      'input[placeholder*="name" i], input[placeholder*="nome" i]')
+          ZOOM_AGREE = ['button:has-text("I Agree")', 'button:has-text("Accetto")']
+          ZOOM_JOIN = ['button.preview-join-button', 'button#joinBtn', 'button:has-text("Join")',
+                       'button:has-text("Entra")', 'button:has-text("Partecipa")']
+          ZOOM_AUDIO = ['button.join-audio-by-voip__join-btn', 'button:has-text("Join Audio by Computer")',
+                        'button:has-text("Computer Audio")', 'button:has-text("Join with Computer Audio")',
+                        'button:has-text("tramite computer")', 'button:has-text("Audio del computer")']
+          ZOOM_MSG = {"auth": "la riunione richiede l'accesso con un account: non posso entrare.",
+                      "pwd": "la riunione chiede un passcode che non ho.",
+                      "captcha": "la pagina chiede una verifica anti-robot (captcha)."}
 
 
           def log(msg):
@@ -104,8 +139,25 @@ jobs:
 
 
           def short(url):
-              # niente query string: puo' contenere token di accesso
+              # niente query string (token di accesso); per Zoom solo il sito
+              if "zoom.us" in url:
+                  return url.split("/")[2] + "/..."
               return url.split("?")[0]
+
+
+          def zoom_web_url(url):
+              # https://sito/j/NUMERO?pwd=...  ->  https://sito/wc/join/NUMERO?pwd=...
+              m = re.match(r"(https?://[^/]+)/j/(\d+)(.*)", url)
+              if m:
+                  return "%s/wc/join/%s%s" % (m.group(1), m.group(2), m.group(3))
+              return url
+
+
+          def page_text(page):
+              try:
+                  return page.locator("body").inner_text(timeout=2000).lower()
+              except Exception:
+                  return ""
 
 
           def shot(page, name):
@@ -190,6 +242,71 @@ jobs:
                   return False
 
 
+          def zoom_step(page, zs):
+              # Gestisce pagina di ingresso Zoom. Ritorna "ok", "auth", "pwd" o "captcha"
+              if any(p in page_text(page) for p in AUTH_PHRASES):
+                  return "auth"
+              if not zs["clicked"] and visible(page, 'iframe[src*="recaptcha"], iframe[title*="reCAPTCHA"]'):
+                  zs["captcha"] += 1
+                  if zs["captcha"] >= 5:
+                      return "captcha"
+              pw = visible(page, 'input#input-for-pwd')
+              if pw:
+                  try:
+                      if not pw.input_value():
+                          zs["pwd"] += 1
+                          if zs["pwd"] >= 3:
+                              return "pwd"
+                  except Exception:
+                      pass
+              for sel in ZOOM_AGREE:
+                  b = visible(page, sel)
+                  if b:
+                      try:
+                          b.click(timeout=3000)
+                          log("Zoom: accettate le condizioni")
+                      except Exception:
+                          pass
+                      break
+              nm = visible(page, NAME_SEL)
+              if nm and (not zs["clicked"] or time.time() - zs["clicked_at"] > 30) and zs["tries"] < 3:
+                  try:
+                      if not nm.input_value():
+                          nm.fill(NOME)
+                          log("Zoom: nome inserito")
+                      for sel in ZOOM_JOIN:
+                          b = visible(page, sel)
+                          if b:
+                              b.click(timeout=3000)
+                              zs["clicked"] = True
+                              zs["clicked_at"] = time.time()
+                              zs["tries"] += 1
+                              log("Zoom: premuto il pulsante di ingresso")
+                              break
+                  except Exception as e:
+                      log("Zoom: avviso %s" % str(e)[:80])
+              return "ok"
+
+
+          def zoom_audio(page):
+              for sel in ZOOM_AUDIO:
+                  b = visible(page, sel)
+                  if b:
+                      try:
+                          b.click(timeout=3000)
+                          return True
+                      except Exception:
+                          pass
+              return False
+
+
+          def zoom_ended(page):
+              u = page.url
+              if "zoom.us" not in u or "postattendee" in u:
+                  return True
+              return ended_text(page)
+
+
           def start_ffmpeg():
               cmd = ["ffmpeg", "-y", "-loglevel", "warning",
                      "-thread_queue_size", "1024", "-f", "x11grab", "-draw_mouse", "0",
@@ -230,12 +347,12 @@ jobs:
                       "--disable-infobars", "--force-device-scale-factor=1",
                       "--disable-renderer-backgrounding",
                       "--disable-backgrounding-occluded-windows"])
-                  ctx = browser.new_context(no_viewport=True, locale="it-IT")
+                  ctx = browser.new_context(no_viewport=True, locale="en-US" if ZOOM else "it-IT")
                   page = ctx.new_page()
                   log("Apro la pagina: %s" % short(URL))
                   for attempt in range(10):
                       try:
-                          page.goto(URL, wait_until="domcontentloaded", timeout=60000)
+                          page.goto(zoom_web_url(URL) if ZOOM else URL, wait_until="domcontentloaded", timeout=60000)
                           break
                       except Exception as e:
                           log("pagina non raggiungibile (%d): %s" % (attempt + 1, str(e)[:80]))
@@ -249,20 +366,65 @@ jobs:
                   rec_start = None
                   audio_tries = 0
                   audio_miss = 0
+                  zs = {"clicked": False, "clicked_at": 0, "tries": 0, "captcha": 0, "pwd": 0}
                   n = 0
                   while time.time() < DEADLINE:
                       n += 1
                       try:
                           pages = ctx.pages
                           cur = pages[-1] if pages else page
-                          if not in_seen:
+                          if ZOOM:
+                              if not in_seen:
+                                  r = zoom_step(cur, zs)
+                                  if r != "ok":
+                                      log("Zoom: %s" % ZOOM_MSG[r])
+                                      shot(cur, "zoom_" + r)
+                                      status = 2
+                                      break
+                                  if zs["clicked"]:
+                                      in_seen = True
+                                      ff = start_ffmpeg()
+                                      rec_start = time.time()
+                                      log("Zoom: ingresso richiesto, registrazione avviata")
+                                      time.sleep(4)
+                                      shot(cur, "sala_1")
+                              else:
+                                  if time.time() - rec_start < 150:
+                                      r = zoom_step(cur, zs)
+                                      if r != "ok":
+                                          log("Zoom: %s" % ZOOM_MSG[r])
+                                          shot(cur, "zoom_" + r)
+                                          status = 2
+                                          break
+                                  if not audio_done:
+                                      if zoom_audio(cur):
+                                          audio_done = True
+                                          log("Zoom: audio del computer attivato")
+                                          time.sleep(2)
+                                          shot(cur, "sala_audio")
+                                      elif time.time() - rec_start > 240:
+                                          audio_done = True
+                                          log("Zoom: pulsante audio non trovato, procedo senza")
+                                          shot(cur, "audio_non_gestito")
+                                  if n % 5 == 0:
+                                      if zoom_ended(cur):
+                                          if gone_since is None:
+                                              gone_since = time.time()
+                                              log("Possibile fine riunione, controllo ancora...")
+                                          elif time.time() - gone_since >= 60:
+                                              log("Riunione terminata")
+                                              status = 0
+                                              break
+                                      else:
+                                          gone_since = None
+                          if not in_seen and not ZOOM:
                               if visible(cur, 'input[type="password"]'):
                                   log("La pagina richiede un accesso con password: non posso proseguire.")
                                   shot(cur, "login_richiesto")
                                   status = 2
                                   break
                               try_name(cur)
-                          if in_room(cur):
+                          if in_room(cur) and not ZOOM:
                               if not in_seen:
                                   in_seen = True
                                   log("Sala rilevata: %s" % short(cur.url))
@@ -291,7 +453,7 @@ jobs:
                                               testi = []
                                           log("Finestra aperta ma nessun pulsante noto. Pulsanti: %s" % testi)
                                           shot(cur, "audio_non_gestito")
-                          if in_seen and n % 5 == 0:
+                          if in_seen and n % 5 == 0 and not ZOOM:
                               bad = (not in_room(cur)) or ended_text(cur)
                               if bad:
                                   if gone_since is None:
